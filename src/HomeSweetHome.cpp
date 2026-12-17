@@ -1,11 +1,17 @@
 #include <windows.h>
 #include <cstdio>
 #include <cstring>
+#include <cmath>
 #include "main.h"
 #include "natives.h"
 #include "house_sets.h"
 #include "house_ownership_runtime.h"
 #include "house_auto.h"
+#include "shared_access.h"
+#include "parked_vehicle.h"
+#include "lockup_door.h"
+#include "partner_routine.h"
+#include "head_out.h"
 
 namespace {
 constexpr unsigned kBuild = 1794606036;
@@ -30,11 +36,23 @@ constexpr size_t kExteriorCount = sizeof(mapRules) / sizeof(mapRules[0]) - 4;
 bool haveExterior = false;
 bool loadingHouse = false, mapsPrepared = false;
 bool interiorSuspended = false;
+bool automatic = true;   // [house] Automatic in HomeSweetHome.ini; off means nothing changes until the hotkey
+// After this, Rockstar's own safehouse script may change the layout and we leave it.
+ULONGLONG layoutUntil = 0;
 ULONGLONG loadDeadline = 0, nextMapRequest = 0;
 house::OwnerBackend ownerBackend;
 house::OwnerPreview ownerPreview;
 bool ownerBackendReady = false;
+house::SharedAccess sharedAccess;
 house::AutoStart automaticStart;
+house::ParkedVehicle parkedVehicle;
+house::PartnerRoutine partnerRoutine;
+bool diagnostics = false;     // [house] Diagnostics=1 logs timing and load positions
+bool chapter1Activities = false;
+Entity parkedEntity{};
+constexpr std::uint32_t kChapterOne = 0x01612dbb;
+constexpr house::Place kHome{-2351.63f, -5522.83f, 8.42f, 0.0f};
+
 
 void describeOwners(const char* label, house::OwnerBackend& backend) {
     house::OwnerState state;
@@ -59,13 +77,14 @@ void prepareMaps() {
         std::snprintf(message, sizeof(message), "HomeSweetHome map snapshot: %s key=%016llx active=%d", rule.label, rule.key, rule.previous);
         logLine(message);
     }
-    mapsPrepared = true;
+    mapsPrepared = true; layoutUntil = GetTickCount64() + 5000;
 }
 void applyMaps(bool interiorLoaded) {
     if (!mapsPrepared) return;
     for (auto& rule : mapRules) {
         if (rule.capturable && !haveExterior) continue;
         if (rule.afterLoad && !interiorLoaded) continue;
+        if (rule.capturable && rule.touched && GetTickCount64() > layoutUntil) continue;
         if (mapGroupActive(rule.key) != rule.wanted) { setMapGroup(rule.key, rule.wanted); rule.touched = true; }
     }
 }
@@ -161,11 +180,13 @@ bool loadBaseline() {
         if (std::strcmp(value, "0") && std::strcmp(value, "1")) return false;
         captured[i] = value[0] == '1';
     }
-    if (GetPrivateProfileIntA("house", "exterior_count", 0, baselinePath) == static_cast<int>(kExteriorCount)) {
+    int exteriorCount = GetPrivateProfileIntA("house", "exterior_count", 0, baselinePath);
+    bool olderCapture = exteriorCount == static_cast<int>(kExteriorCount) - 1;   // v0.1.0, before the punching bag
+    if (olderCapture || exteriorCount == static_cast<int>(kExteriorCount)) {
         bool complete = true;
         for (auto& rule : mapRules) if (rule.capturable) {
             char name[24], value[8]; std::snprintf(name, sizeof(name), "%016llx", rule.key);
-            GetPrivateProfileStringA("exterior", name, "", value, sizeof(value), baselinePath);
+            GetPrivateProfileStringA("exterior", name, olderCapture && rule.key == 0x0ed5768e0eac609bull ? "0" : "", value, sizeof(value), baselinePath);
             if (std::strcmp(value, "0") && std::strcmp(value, "1")) { complete = false; break; }
             rule.wanted = value[0] == '1';
         }
@@ -199,12 +220,126 @@ void refreshHouseInterior(int target) {
     if (target != ownedInterior || interiorSuspended) {
         ownedInterior = target;
         readSets(target, previous);
-        interiorSuspended = false;
+        interiorSuspended = false; layoutUntil = GetTickCount64() + 5000;
         logLine("HomeSweetHome: streamed house reacquired; restoration remains enabled.");
     }
-    writeSets(target, captured);
+    if (GetTickCount64() <= layoutUntil) { writeSets(target, captured); return; }
+    static unsigned reported = ~0u; bool actual[kCount]; readSets(target, actual); unsigned changed = 0;
+    for (size_t i = 0; i < kCount; i++) changed += actual[i] != captured[i];
+    if (changed != reported) {
+        char line[140]; std::snprintf(line, sizeof(line), "HomeSweetHome: the game has changed %u of %zu layout sets; leaving them.", changed, kCount);
+        logLine(line); reported = changed;
+    }
+}
+house::Place placeOf(Entity entity) {
+    Vector3 p = ENTITY::GET_ENTITY_COORDS(entity, FALSE);
+    house::Place out; out.x = p.x; out.y = p.y; out.z = p.z; out.heading = ENTITY::GET_ENTITY_HEADING(entity);
+    return out;
+}
+void logPlace(const char* label, const house::Place& p) {
+    char line[200]; std::snprintf(line, sizeof(line), "HomeSweetHome %s: %.1f,%.1f,%.1f heading=%.2f from_house=%.0fm", label, p.x, p.y, p.z, p.heading,
+        std::sqrt(house::distanceSquared(p, kHome)));
+    logLine(line);
+}
+void rememberParkedVehicle() {
+    parkedVehicle.cancel();
+    parkedEntity = PLAYER::GET_PLAYERS_LAST_VEHICLE();
+    if (!parkedEntity.valid() || !ENTITY::DOES_ENTITY_EXIST(parkedEntity)) return;
+    if (parkedVehicle.begin(placeOf(parkedEntity), kHome, GetTickCount64())) logPlace("vehicle parked", parkedVehicle.place());
+}
+void updateParkedVehicle(Ped player, int target) {
+    if (!parkedVehicle.watching()) return;
+    bool exists = parkedEntity.valid() && ENTITY::DOES_ENTITY_EXIST(parkedEntity);
+    bool inUse = exists && PED::GET_VEHICLE_PED_IS_USING(player, FALSE).valid();
+    house::Place now = exists ? placeOf(parkedEntity) : house::Place{};
+    switch (parkedVehicle.observe(exists, inUse, now, enabled && ready(target), GetTickCount64())) {
+    case house::ParkedVehicle::Event::Return: {
+        logPlace("vehicle was moved by the game to", now);
+        Vector3 p; p.x = parkedVehicle.place().x; p.y = parkedVehicle.place().y; p.z = parkedVehicle.place().z + 0.3f;
+        ENTITY::SET_ENTITY_COORDS_NO_OFFSET(parkedEntity, p, FALSE, FALSE, FALSE, 0.0f);
+        ENTITY::SET_ENTITY_HEADING(parkedEntity, parkedVehicle.place().heading);
+        logPlace("vehicle returned to", placeOf(parkedEntity));
+        break; }
+    case house::ParkedVehicle::Event::Gone: logLine("HomeSweetHome: the game removed the parked vehicle; nothing to return."); break;
+    case house::ParkedVehicle::Event::Finished: logLine("HomeSweetHome: parked vehicle stayed put."); break;
+    default: break;
+    }
+}
+// Evidence for the save/load spawn decision. Observes only.
+void logSpawn(bool playable, Ped player) {
+    static bool was = false; static int step = 0; static ULONGLONG since = 0;
+    if (!playable) { was = false; return; }
+    if (!was) { was = true; step = 0; since = GetTickCount64(); }
+    const ULONGLONG at[] = {0, 3000, 10000};
+    if (step < 3 && GetTickCount64() - since >= at[step]) {
+        logPlace(step == 0 ? "load spawn" : step == 1 ? "load spawn +3s" : "load spawn +10s", placeOf(player)); ++step;
+    }
+}
+// Same two natives the game's own storyhubs script uses to name the active character.
+std::uint32_t activeCharacter() {
+    return vh::invoke<std::uint32_t>(0x6BB683FC651CCE47ull, vh::invoke<int>(0x26A8372BB81C7A4Full));
+}
+bool chapterActive(std::uint32_t flag) { return vh::invoke<BOOL>(0xD0D3FDB70A5FEE95ull, flag) != 0; }
+// Lucia only has a life here while Jason is being played; Rockstar never wrote the
+// reverse. Starts after loading, once the house is standing.
+void updatePartnerRoutine(bool atHouse) {
+    static std::uint32_t logged = 0; static bool noted = false;
+    if (!noted && house::HeadOut::hidden) { logLine("HomeSweetHome: Head Out hidden at the house."); noted = true; }
+    if (enabled && partnerRoutine.search(GetTickCount64())) logged = 0;
+    if (!partnerRoutine.current()) return;
+    std::uint32_t wanted = kChapterOne;
+    if (enabled && activeCharacter() == house::SharedAccess::Jason)
+        for (auto flag : house::PartnerRoutine::Chapters) if (chapterActive(flag)) wanted = flag;
+    house::HeadOut::suppress = atHouse && wanted != kChapterOne;
+    if (partnerRoutine.require(wanted) && wanted != logged) {
+        logLine(wanted == kChapterOne ? "HomeSweetHome: partner routine off." : "HomeSweetHome: partner routine allowed; Lucia lives here while Jason is played.");
+        logged = wanted;
+    }
+}
+// Unlock the room under the house with the game's own request, once per visit.
+void updateLockup(bool atHouse) {
+    static ULONGLONG next = 0; static bool done = false; static std::uint32_t logged = ~0u;
+    if (!atHouse) { done = false; logged = ~0u; return; }
+    if (done || GetTickCount64() < next) return;
+    next = GetTickCount64() + 2000;
+    auto door = house::DoorRegistry::read(reinterpret_cast<std::uintptr_t>(getGameBase()) + 0x7c22880, house::DoorRegistry::Lockup);
+    std::uint32_t state = door.flags ^ (door.present ? 2u : 0u) ^ (door.streamed ? 4u : 0u);
+    if (state != logged) {
+        char line[150]; std::snprintf(line, sizeof(line), "HomeSweetHome: lockup door present=%d streamed=%d locked=%d flags=%08x.", door.present, door.streamed, door.locked, door.flags);
+        logLine(line); logged = state;
+    }
+    if (!door.present || !door.streamed) return;
+    if (door.locked) vh::invoke<void>(0x395269F19E3F424Eull, house::DoorRegistry::Lockup, TRUE, 1, 0, 0);
+    else done = true;
+}
+void measure(const LARGE_INTEGER& start) {
+    static double total = 0, worst = 0; static unsigned ticks = 0; static ULONGLONG since = GetTickCount64(); static unsigned lines = 0;
+    LARGE_INTEGER now, rate; QueryPerformanceCounter(&now); QueryPerformanceFrequency(&rate);
+    double ms = (now.QuadPart - start.QuadPart) * 1000.0 / rate.QuadPart; total += ms; ++ticks; if (ms > worst) worst = ms;
+    ULONGLONG t = GetTickCount64(); if (t - since < 10000) return;
+    if (lines < 60) { char line[160]; std::snprintf(line, sizeof(line), "HomeSweetHome timing: %.1f ticks/s, this mod %.2f ms average, %.1f ms worst.", ticks * 1000.0 / (t - since), total / ticks, worst); logLine(line); ++lines; }
+    total = worst = 0; ticks = 0; since = t;
+}
+void enableAutomatically() {
+    prepareMaps(); applyMaps(true);
+    enabled = true; ownedInterior = 0; interiorSuspended = true;
+    ownerPreview.start(ownerBackend, mapRules[2].previous);
+    describeOwners("Key Lento automatic", ownerBackend);
+}
+void updateSharedAccess(bool atHouse) {
+    static std::uint32_t logged = 0;
+    if (enabled && sharedAccess.search(GetTickCount64())) logLine("HomeSweetHome: stash record found.");
+    if (!atHouse) { sharedAccess.restore(); logged = 0; return; }
+    std::uint32_t who = activeCharacter();
+    if (sharedAccess.apply(who) && who != logged) {
+        logLine(who == house::SharedAccess::Lucia ? "HomeSweetHome: shared stash ready for Lucia." : "HomeSweetHome: shared stash ready for Jason.");
+        logged = who;
+    }
 }
 void stop() {
+    house::HeadOut::suppress = false;
+    partnerRoutine.restore(); partnerRoutine.reset();
+    sharedAccess.restore(); sharedAccess.reset(); parkedVehicle.cancel();
     if (!enabled && !loadingHouse && !mapsPrepared) return;
     if (ownerPreview.engaged()) {
         bool restored = ownerPreview.stop(ownerBackend);
@@ -224,7 +359,9 @@ void run() {
         0xA3B96F8F322C9361ull, 0xA89B909E4BE89767ull, 0xA6086093FE83E4CEull,
         0x2BA240376BEA9F2Dull, 0xEDA0A7BDCD7EF35Dull, 0xEE3128C6E8B2F554ull, 0xF85AE000CC47E5D3ull,
         0x85651925A68983A5ull, 0xEF42C48328864646ull, 0x4BFEB469A5C1A308ull,
-        0xD1F0E9882BD42914ull, 0x6F9A64F38E2B40A7ull
+        0xD1F0E9882BD42914ull, 0x6F9A64F38E2B40A7ull,
+        0x26A8372BB81C7A4Full, 0x6BB683FC651CCE47ull, 0xF4F4E615D069188Dull, 0xE5D157829F6B52FEull,
+        0x53E25C7ADC65CCAEull, 0xBA3B9AE430D463F9ull, 0x91D0AAF83DCF226Aull, 0xD0D3FDB70A5FEE95ull, 0x395269F19E3F424Eull
     };
     for (auto id : required) if (!nativeExists(id)) { tell("HomeSweetHome: required native missing; disabled."); for (;;) WAIT(1000); }
     if (!GetModuleFileNameA(module, baselinePath, MAX_PATH)) { for (;;) WAIT(1000); }
@@ -233,60 +370,91 @@ void run() {
     std::strcpy(slash + 1, "HomeSweetHome.early.ini");
     std::strcpy(commandPath, baselinePath);
     std::strcpy(std::strrchr(commandPath, '\\') + 1, "HomeSweetHome.command");
+    {
+        char settings[MAX_PATH]; std::strcpy(settings, baselinePath);
+        std::strcpy(std::strrchr(settings, '\\') + 1, "HomeSweetHome.ini");
+        automatic = GetPrivateProfileIntA("house", "Automatic", 1, settings) != 0;
+        diagnostics = GetPrivateProfileIntA("house", "Diagnostics", 0, settings) != 0;
+        chapter1Activities = GetPrivateProfileIntA("HomeSweetHome", "EnableChapter1Activities", 0, settings) == 1;
+        if (!automatic) { automaticStart.cancel(); logLine("HomeSweetHome: automatic restoration is OFF; the house and safehouse script are left alone."); }
+    }
     haveBaseline = loadBaseline();
     ownerBackendReady = ownerBackend.initialize();
+    if (chapter1Activities && !house::HeadOut::install(static_cast<unsigned char*>(getGameBase()))) {
+        chapter1Activities = false; logLine("HomeSweetHome: Head Out could not be guarded; partner routine left off.");
+    }
+    if (chapter1Activities) partnerRoutine.range(0x110000000ull, 0x140000000ull);
+    logLine(chapter1Activities ? "HomeSweetHome: Chapter 1 activities enabled." : "HomeSweetHome: Chapter 1 activities disabled.");
+    sharedAccess.range(0x100000000ull, 0x140000000ull);
+    sharedAccess.likely(0x128000000ull, 0x130000000ull);
     logLine(ownerBackendReady ? "HomeSweetHome: exact-build ownership callbacks verified." : "HomeSweetHome: ownership callback guard failed; scenery preview remains available.");
-    tell("Key Lento restoration loads automatically. Ctrl+Shift+F11 turns it off.");
+    tell("Key Lento restoration loads automatically. Ctrl+Shift+8 toggles; Ctrl+Shift+0 turns off.");
     ULONGLONG nextApply = 0;
-    ULONGLONG nextCommand = 0;
+    ULONGLONG nextCommand = 0, nextValid = 0, nextUpkeep = 0;
     for (;;) {
-        bool captureKey = key(VK_F6), applyKey = key(VK_F8), stopKey = key(VK_F11);
+        LARGE_INTEGER tickStart{}; if (diagnostics) QueryPerformanceCounter(&tickStart);
+        const ULONGLONG tick = GetTickCount64();
+        bool captureNumber = key('6'), applyNumber = key('8'), stopNumber = key('0');
+        bool captureFunction = key(VK_F6), applyFunction = key(VK_F8), stopFunction = key(VK_F11);
+        bool captureKey = captureNumber || captureFunction, applyKey = applyNumber || applyFunction, stopKey = stopNumber || stopFunction;
         if (GetTickCount64() >= nextCommand) { stopKey = offCommand() || stopKey; nextCommand = GetTickCount64() + 500; }
         if (stopKey) {
-            automaticStart.cancel();
+
             bool wasActive = enabled || loadingHouse || mapsPrepared;
+            automaticStart.cancel();
             if (enabled || loadingHouse || mapsPrepared) stop();
             else if (!wasActive) tell("House preview is already off.");
         }
         Ped player = PLAYER::PLAYER_PED_ID();
+        bool loadingScreen = DLC::GET_IS_LOADING_SCREEN_ACTIVE();
+        // A save load replaces the property records; notice before the player exists.
+        bool checkRecords = enabled && (loadingScreen || tick >= nextValid);
+        if (checkRecords) nextValid = tick + 100;
+        if (checkRecords && !ownerPreview.valid(ownerBackend)) {
+            logLine("HomeSweetHome: property registry changed; waiting for loaded save.");
+            stop(); automaticStart.reset();
+        }
+        if (loadingScreen) {
+            if (diagnostics) logSpawn(false, player);
+            // Activating the property sends nearby cars to the chapter's home, so do
+            // it before the game places the player's car, not a few seconds after.
+            house::OwnerState early;
+            if (automatic && haveBaseline && !enabled && !loadingHouse && automaticStart.waiting() && ownerBackendReady &&
+                !chapterActive(kChapterOne) && mapGroupActive(mapRules[2].key) && ownerBackend.read(early)) {
+                logLine("HomeSweetHome: restoring the house during loading.");
+                enableAutomatically(); automaticStart.cancel(); nextApply = 0; nextMapRequest = GetTickCount64() + 1000;
+            }
+        }
+        if (!player.valid() || !nativeExists(0xD1F0E9882BD42914ull) || !ENTITY::DOES_ENTITY_EXIST(player)) { WAIT(loadingScreen ? 0 : 100); continue; }
+        if (diagnostics) logSpawn(!loadingScreen, player);
         house::OwnerState startupKeyLento;
-        bool playable = !DLC::GET_IS_LOADING_SCREEN_ACTIVE() && player.valid() &&
-            ENTITY::DOES_ENTITY_EXIST(player) && ownerBackendReady &&
-            ownerBackend.read(startupKeyLento);
-        if (automaticStart.observe(playable, startupKeyLento, GetTickCount64())) {
-            if (haveBaseline && !enabled && !loadingHouse) {
-                prepareMaps();
-                // Map requests work away from the house too. Interior writes wait
-                // until refreshHouseInterior sees the verified streamed instance.
-                applyMaps(true); enabled = true; ownedInterior = 0; interiorSuspended = true;
-                auto result = ownerPreview.start(ownerBackend, mapRules[2].previous);
-                describeOwners("Key Lento automatic", ownerBackend);
-                if (result == house::OwnerResult::Unavailable || result == house::OwnerResult::Failed)
-                    logLine("HomeSweetHome: automatic Key Lento scenery enabled; interaction ownership failed.");
+        bool playable = automatic && automaticStart.waiting() && !loadingScreen && ownerBackendReady && ownerBackend.read(startupKeyLento);
+        // Only after the fire: an early save still has Rockstar's own house.
+        if (automatic && !chapterActive(kChapterOne) && automaticStart.observe(playable, startupKeyLento, GetTickCount64()) && haveBaseline && !enabled && !loadingHouse) {
+            if (!mapGroupActive(mapRules[2].key)) tell("HomeSweetHome: house not burned in this save; left alone.");
+            else {
+                enableAutomatically();
                 nextApply = 0; nextMapRequest = GetTickCount64() + 1000;
             }
-            tell(enabled ? "Key Lento restoration enabled automatically." : "Key Lento setup incomplete; check capture and ViceHook.log.");
         }
-        if (!player.valid() || !nativeExists(0xD1F0E9882BD42914ull) || !ENTITY::DOES_ENTITY_EXIST(player)) { WAIT(100); continue; }
         Vector3 p = ENTITY::GET_ENTITY_COORDS(player, FALSE);
         float dx = p.x + 2351.63f, dy = p.y + 5522.83f;
         bool nearby = dx * dx + dy * dy < 150.0f * 150.0f;
         int target = 0, inside = 0;
+        if (!nearby) interiorSuspended = enabled || interiorSuspended;
         if (nearby) {
             target = houseHandle();
             inside = INTERIOR::GET_INTERIOR_FROM_ENTITY(player);
         }
-        if (enabled && !ownerPreview.valid(ownerBackend)) {
-            logLine("HomeSweetHome: property registry changed; waiting for loaded save.");
-            stop(); automaticStart.reset();
-        }
         if (captureKey) {
-            if (enabled || loadingHouse) tell("Turn preview off before capturing a baseline.");
-            else if (!ready(target) || inside != target) tell("Enter the Key Lento house before capturing.");
-            else { haveBaseline = saveBaseline(target); tell(haveBaseline && haveExterior ? "House interior and exterior renovations captured." : "Full house capture failed; check the log."); }
+            const char* result;
+            if (enabled || loadingHouse) result = "Turn restoration off before capturing.";
+            else if (!ready(target) || inside != target) result = "Enter the Key Lento house before capturing.";
+            else { haveBaseline = saveBaseline(target); result = haveBaseline && haveExterior ? "House interior and exterior captured." : "House capture failed; check ViceHook.log."; }
+            tell(result); showNotification(result);
         }
         if (applyKey) {
-            automaticStart.cancel();
+
             describeInterior("house-point", target);
             describeInterior("player", inside);
             if (enabled || loadingHouse) stop();
@@ -294,6 +462,7 @@ void run() {
             else if (!nearby) tell("Visit the Key Lento house before enabling.");
             else {
                 if (!haveExterior) tell("This capture has no exterior states. Recapture with Ctrl+Shift+F6 in your early save.");
+                rememberParkedVehicle();
                 prepareMaps(); applyMaps(false); loadingHouse = true;
                 loadDeadline = GetTickCount64() + 15000; nextMapRequest = GetTickCount64() + 1000;
                 tell("Requesting original house map. Wait up to 15 seconds.");
@@ -320,8 +489,18 @@ void run() {
                 tell("House map request timed out; request reverted. No interior sets changed.");
             } else if (now >= nextMapRequest) { applyMaps(false); nextMapRequest = now + 1000; }
         }
-        if (enabled && mapsPrepared && GetTickCount64() >= nextMapRequest) { applyMaps(true); nextMapRequest = GetTickCount64() + 1000; }
-        if (enabled && GetTickCount64() >= nextApply) { refreshHouseInterior(target); nextApply = GetTickCount64() + 1000; }
+        if (enabled && mapsPrepared && GetTickCount64() >= nextMapRequest) { applyMaps(true); nextMapRequest = GetTickCount64() + (nearby ? 1000 : 5000); }
+        if (enabled && nearby && GetTickCount64() >= nextApply) { refreshHouseInterior(target); nextApply = GetTickCount64() + 1000; }
+        updateParkedVehicle(player, target);
+        // Four times a second is plenty to follow a character switch; searches for
+        // reloaded records still advance every tick until they finish.
+        if (tick >= nextUpkeep || sharedAccess.searching(tick) || partnerRoutine.searching(tick)) {
+            nextUpkeep = tick + 250;
+            updateSharedAccess(enabled && nearby);
+            updateLockup(enabled && nearby);
+            if (chapter1Activities) updatePartnerRoutine(enabled && nearby);
+        }
+        if (diagnostics) measure(tickStart);
         WAIT(0);
     }
 }
@@ -331,6 +510,7 @@ BOOL APIENTRY DllMain(HMODULE self, DWORD reason, LPVOID) {
         module = self; DisableThreadLibraryCalls(self); scriptRegister(self, run);
     }
     if (reason == DLL_PROCESS_DETACH) {
+        house::HeadOut::remove(); partnerRoutine.restore(); sharedAccess.restore();
         scriptUnregister(self);
     }
     return TRUE;

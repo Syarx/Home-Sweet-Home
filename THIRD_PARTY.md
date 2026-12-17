@@ -8,8 +8,8 @@
   [Upstream](https://github.com/modpapi/scripthook-vi).
   [Attribution](licenses/ViceHook-NOTICE.md),
   [license](licenses/NativeDB-LICENSE.txt). These declarations are unmodified.
-- **MinHook v1.3.3**, by Tsuda Kageyu — BSD 2-Clause. Used inside the bundled
-  ViceHook dependency; Home Sweet Home does not install a MinHook detour itself.
+- **MinHook v1.3.3**, by Tsuda Kageyu — BSD 2-Clause. Built into Home Sweet
+  Home and also used by the bundled ViceHook dependency.
   [License](licenses/MinHook-LICENSE.txt).
 
 Game files, executable images, save files, shader caches are not included in this repository or release.

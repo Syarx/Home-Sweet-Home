@@ -10,11 +10,11 @@ missions, story progress, character unlocks, or furniture-moving missions.
 3. Set the renovations/furniture to the state you want, then enter the main
    house interior.
 4. Press Ctrl+Shift+F6 once. Check `ViceHook.log` for the capture result; the
-   mod deliberately shows no popups. A timestamped INI backup is made before
+   mod also shows a short message in game. A timestamped INI backup is made before
    a successful replacement.
 5. Load the later save and use normal automatic restoration. If you remain
    in the same session with manual-off active, restart the game or toggle
    restoration with Ctrl+Shift+F8 while near the house.
 
 The capture contains appearance flags, not a copy of the save or game archives.
-Lucia's bed/stash limitation is not fixed by changing this preset.
+Changing this preset does not affect who can use the bed or stash.

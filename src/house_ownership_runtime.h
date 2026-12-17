@@ -3,14 +3,18 @@
 #include "house_ownership.h"
 
 namespace house {
+// VirtualQuery walks every page of a region that shares its attributes, which
+// costs milliseconds inside the game's multi-gigabyte heaps. Probe pages instead.
 inline bool readable(const void* address, size_t bytes) {
     if (!address || !bytes) return false;
     auto p = reinterpret_cast<std::uintptr_t>(address);
-    if (p + bytes < p) return false;
-    MEMORY_BASIC_INFORMATION info{};
-    return VirtualQuery(address, &info, sizeof(info)) == sizeof(info) && info.State == MEM_COMMIT &&
-        !(info.Protect & (PAGE_GUARD | PAGE_NOACCESS)) && (info.Protect & 0xee) &&
-        p + bytes <= reinterpret_cast<std::uintptr_t>(info.BaseAddress) + info.RegionSize;
+    if (p < 0x10000 || p + bytes < p) return false;
+    for (std::uintptr_t at = p; ; at = (at & ~std::uintptr_t{0xfff}) + 0x1000) {
+        if (at >= p + bytes) at = p + bytes - 1;
+        unsigned char value; SIZE_T got = 0;
+        if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(at), &value, 1, &got) || got != 1) return false;
+        if (at == p + bytes - 1) return true;
+    }
 }
 class OwnerBackend {
     unsigned char* image = nullptr;

@@ -10,6 +10,7 @@ class AutoStart {
     bool settling = false, armed = true;
 public:
     void cancel() { armed = false; settling = false; }
+    bool waiting() const { return armed; }
     void reset() { armed = true; settling = false; }
     bool observe(bool playable, const OwnerState& a, std::uint64_t now) {
         if (!armed) return false;

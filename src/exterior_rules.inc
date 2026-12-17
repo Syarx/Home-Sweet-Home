@@ -22,3 +22,4 @@
     {0xbdfe79241d48aef1ull, false, true, false, false, "ky_35_repair_roof_section_1", true},
     {0x3c1c9130ea8e3ec1ull, false, true, false, false, "ky_35_repair_roof_section_2", true},
     {0x77b04bfeea855ac1ull, false, true, false, false, "ky_35_repair_roof_section_3", true},
+    {0x0ed5768e0eac609bull, false, true, false, false, "prop_am_punching_bag_01a", true},

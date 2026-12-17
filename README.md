@@ -1,9 +1,13 @@
 # Home Sweet Home
 
+*Mods that feel like they belong.*
+
+Version 0.2.0 · [Changelog](CHANGELOG.md)
+
 Restore the Key Lento house, inside and out, so you can use it again after it
 burns down in the story. The mod turns on automatically when you load your save.
 
-[Download v0.1.0](https://github.com/sjackp/Home-Sweet-Home/releases/tag/v0.1.0)
+[Downloads](https://github.com/sjackp/Home-Sweet-Home/releases)
 
 ## Requirements
 
@@ -14,7 +18,7 @@ Tested on Windows with GTA VI Xbox build **1.0.2.1** and **LarpCity 1.3.0
 
 1. Close the game and extract the release ZIP.
 2. In Americas Launcher, go to **Mods → Larpcity (Community) → Open mods folder**.
-3. Drag **HomeSweetHome.asi** and **HomeSweetHome.early.ini** into that folder.
+3. Drag **HomeSweetHome.asi**, **HomeSweetHome.early.ini** and **HomeSweetHome.ini** into that folder.
 4. Copy **ViceHook.dll** there too if you don't already have it.
 5. Launch the game normally and visit the house.
 
@@ -29,14 +33,30 @@ Back up your save before using the mod.
 No hotkeys are needed for normal use. To use your own house appearance, see
 [custom captures](docs/CUSTOMIZATION.md).
 
-## Known issue
+## Settings
 
-Lucia cannot use the bed or stash. Jason can.
+Edit `HomeSweetHome.ini` with the game closed.
+
+- `Automatic=0` stops the house restoring itself. Use Ctrl+Shift+F8 instead.
+- Under `[HomeSweetHome]`, set `EnableChapter1Activities=1` to enable the Chapter 1
+  domestic activities and cutscenes at the restored house. The default is `0`,
+  which leaves switching and regrouping to the game's normal free-roam rules.
+  This setting replaces `PartnerRoutine`. It applies to the restored property
+  in later chapters. A normal Chapter 1 playthrough keeps its story activities.
+
+## Known issues
+
+- Lucia has no bed prompt. The game only has Jason's sleep scene for this house.
+- A save made at the house loads you in on the street nearby, not inside.
+- Immersive mode can impose Chapter 1 switching and companion behavior, including
+  Lucia's scripted taxi arrival. The existing **Head Out** guard still hides the
+  option that crashed during later chapters.
 
 ## Update or uninstall
 
-Close the game first. To update, replace **HomeSweetHome.asi**. Keep your
-existing INI if you've made a custom capture.
+Close the game first. To update from v0.1.0, replace **HomeSweetHome.asi** and add
+**HomeSweetHome.ini**. Replace **HomeSweetHome.early.ini** too if you want the finished
+furniture. Keep your own if you made a custom capture.
 
 To uninstall, remove **HomeSweetHome.asi**. Leave ViceHook.dll if other mods
 use it. Removing the mod does not undo changes already saved by the game.

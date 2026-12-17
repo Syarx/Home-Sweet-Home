@@ -1,7 +1,5 @@
 # Home Sweet Home
 
-*Mods that feel like they belong.*
-
 Version 0.2.0 · [Changelog](CHANGELOG.md)
 
 Restore the Key Lento house, inside and out, so you can use it again after it
